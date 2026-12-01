@@ -8,7 +8,7 @@ program that runs its own event loop and speaks a handful of interfaces it knows
 | --- | --- |
 | Connecting | `Connect`, `FromDescriptor`, `SessionSocket` |
 | Requests | `NewRequest`, `Request.U32`, `I32`, `Fixed`, `Text`, `Array`, `Pass`, `Connection.Send` |
-| Events | `Connection.Read`, `Connection.Roundtrip`, `ArgsOf`, `Args.U32`, `I32`, `Fixed`, `Text`, `Array` |
+| Events | `Connection.Read`, `Connection.Roundtrip`, `ArgsOf`, `Args.U32`, `I32`, `Fixed`, `Text`, `NullableText`, `Array` |
 | Descriptors | `Request.Pass` sends one, `Connection.TakeDescriptor` takes the ones that came |
 | Registry | `GetRegistry`, `GlobalOf`, `RemovedGlobal`, `NewGlobals`, `Bind` |
 
@@ -24,7 +24,7 @@ closed at the next read.
 ## Use
 
 ```
-dependency wayland ^0.1.1 registry foundation
+dependency wayland ^0.1.2 registry foundation
 ```
 
 ```foundation

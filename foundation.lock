@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root wayland 0.1.1
+root wayland 0.1.2
 target linux
 package linux 0.1.39 sha256:cfd25871735c00d083596fa07ee87df71d57ab39e2208bb71e282df93138b701 registry foundation
 package reals 0.1.1 sha256:c799a05e53ee0c1b6caf7c4649a785cc136742355e4d8355a907bf138cb38729 registry foundation

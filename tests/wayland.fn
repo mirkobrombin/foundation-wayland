@@ -72,6 +72,26 @@ test "arguments are read back in order" {
     expect(args.U32() == 0 && args.Short)
 }
 
+test "a null string is told apart from an empty one" {
+    const body = "01000000" + "00000000" + "00000000" + "07000000"
+    const event = Event { Object = 2 Opcode = 0 Data = hexOf(body) }
+    var args = ArgsOf(event)
+    match args.NullableText() {
+        Some(found): expect(found == "")
+        None: panic("an empty string read as null")
+    }
+    match args.NullableText() {
+        Some(found): panic("a null string read as text")
+        None: expect(args.Short)
+    }
+    const cut = Event { Object = 2 Opcode = 0 Data = hexOf("0500000061626364") }
+    var short = ArgsOf(cut)
+    match short.NullableText() {
+        Some(found): panic("a string cut before its padding was read")
+        None: expect(short.Short)
+    }
+}
+
 test "the registry announces its globals within a roundtrip" {
     const ends = pair()
     var connection = FromDescriptor(ends.First)

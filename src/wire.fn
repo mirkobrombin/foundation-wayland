@@ -271,6 +271,24 @@ struct Args {
         texts.Lossy(raw)
     }
 
+    // Reads a string that may be null: nothing when it is null or when
+    // the event ends before its padding does, which also marks the reader
+    // as short.
+    fn NullableText(&self) Option<String> {
+        const size = u64.From(self.U32())
+        if self.Short return .None
+        if size == 0 || self.at + padded(size) > lengthOf(self.data) {
+            self.Short = true
+            return .None
+        }
+        const raw = self.data.Slice(self.at, self.at + size - 1) else {
+            self.Short = true
+            return .None
+        }
+        self.at += padded(size)
+        .Some(texts.Lossy(raw))
+    }
+
     // Reads an array of bytes.
     fn Array(&self) own bytes.Bytes {
         const size = u64.From(self.U32())
