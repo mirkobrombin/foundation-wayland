@@ -1,0 +1,295 @@
+package wayland
+
+import reals
+import std.bytes
+import std.text
+import texts
+
+// The largest message the protocol allows, header included.
+fn MaxMessage() u64 {
+    4096
+}
+
+fn littleOf(value u64) own bytes.Bytes {
+    const sized = bytes.NewBuilder(4) else {
+        return bytes.FromText("")
+    }
+    var out = sized
+    var index u64 = 0
+    while index < 4 {
+        // Four bytes always fit the builder made for them.
+        discard out.WriteByte((value >> (index * 8)) & 255)
+        index += 1
+    }
+    const made = out.Finish() else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn littleAt(data bytes.Bytes, at u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const part = data.At(at + index) else {
+            return 0
+        }
+        value = value | (part << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn twos(value i32) u64 {
+    const wide = i64.From(value)
+    var shifted = wide
+    if wide < 0 {
+        shifted = wide + 4294967296
+    }
+    const bits = u64.From(shifted) else {
+        return 0
+    }
+    bits
+}
+
+fn padded(size u64) u64 {
+    (size + 3) / 4 * 4
+}
+
+// Turns a number into the 24.8 fixed point the protocol carries, rounded
+// to the nearest step.
+fn FixedOf(value f64) i32 {
+    const whole = reals.Whole(reals.Rounded(value * 256.0))
+    const small = i32.From(whole) else {
+        if whole < 0 return 0 - 2147483647 - 1
+        return 2147483647
+    }
+    small
+}
+
+// Turns 24.8 fixed point back into a number.
+fn FixedValue(value i32) f64 {
+    reals.Of(i64.From(value)) / 256.0
+}
+
+// A request being written: the object it goes to, its opcode, its
+// arguments in order, and at most one descriptor sent along.
+struct Request {
+    // Holds the id of the object the request goes to.
+    Object u32
+    // Holds the number of the request within the object's interface.
+    Opcode u16
+    body own bytes.Builder
+    // Holds the descriptor sent with the request, or -1. The caller
+    // still owns it.
+    Descriptor i32
+    broken bool
+
+    fn write(&self, data bytes.Bytes) void {
+        const wrote = self.body.Write(data)
+        match wrote {
+            Ok: {}
+            Err(error): {
+                self.broken = true
+            }
+        }
+    }
+
+    // Adds an unsigned number, an object id or a new id.
+    fn U32(&self, value u32) void {
+        self.write(littleOf(u64.From(value)))
+    }
+
+    // Adds a signed number.
+    fn I32(&self, value i32) void {
+        self.write(littleOf(twos(value)))
+    }
+
+    // Adds a number in 24.8 fixed point.
+    fn Fixed(&self, value f64) void {
+        self.I32(FixedOf(value))
+    }
+
+    // Adds a string; the protocol ends it with a zero byte and pads it.
+    fn Text(&self, value String) void {
+        const size = text.ByteLen(value) + 1
+        const length = u32.From(size) else {
+            self.broken = true
+            return
+        }
+        self.U32(length)
+        self.write(bytes.FromText(value + "\0"))
+        self.pad(size)
+    }
+
+    // Adds an array of bytes, padded.
+    fn Array(&self, data bytes.Bytes) void {
+        const size = data.Len() else {
+            self.broken = true
+            return
+        }
+        const length = u32.From(size) else {
+            self.broken = true
+            return
+        }
+        self.U32(length)
+        self.write(data)
+        self.pad(size)
+    }
+
+    fn pad(&self, size u64) void {
+        var left = padded(size) - size
+        while left > 0 {
+            // A byte always fits a builder with no limit.
+            discard self.body.WriteByte(0)
+            left -= 1
+        }
+    }
+
+    // Sends a descriptor with the request; the caller still owns it.
+    fn Pass(&self, descriptor i32) void {
+        self.Descriptor = descriptor
+    }
+
+    // Returns the whole message, header included, or nothing when an
+    // argument could not be written.
+    fn Encoded(&self) Option<own bytes.Bytes> {
+        if self.broken return .None
+        const body = self.body.Finish() else {
+            return .None
+        }
+        const size = body.Len() else {
+            return .None
+        }
+        if size + 8 > MaxMessage() return .None
+        const sized = bytes.NewBuilder(size + 8) else {
+            return .None
+        }
+        var out = sized
+        const head = (size + 8) << 16 | u64.From(self.Opcode)
+        out.Write(littleOf(u64.From(self.Object))) else {
+            return .None
+        }
+        out.Write(littleOf(head)) else {
+            return .None
+        }
+        out.Write(body) else {
+            return .None
+        }
+        const made = out.Finish() else {
+            return .None
+        }
+        .Some(made)
+    }
+}
+
+// Starts a request to an object.
+fn NewRequest(object u32, opcode u16) own Request {
+    const body = bytes.NewBuilder(MaxMessage()) else {
+        panic("out of memory")
+    }
+    own Request {
+        Object = object
+        Opcode = opcode
+        body = body
+        Descriptor = 0 - 1
+        broken = false
+    }
+}
+
+// An event a compositor sent: the object it came from, its opcode and
+// its arguments, to be read in order with `Args`.
+struct Event {
+    // Holds the id of the object that sent the event.
+    Object u32
+    // Holds the number of the event within the object's interface.
+    Opcode u16
+    // Holds the arguments, as they came.
+    Data own bytes.Bytes
+}
+
+// Reads the arguments of an event in order. A read past the end gives
+// zero values and marks the reader as short.
+struct Args {
+    data own bytes.Bytes
+    at u64
+    // Tells whether a read ran past the end.
+    Short bool
+
+    // Reads an unsigned number, an object id or a new id.
+    fn U32(&self) u32 {
+        if self.at + 4 > lengthOf(self.data) {
+            self.Short = true
+            return 0
+        }
+        const value = littleAt(self.data, self.at)
+        self.at += 4
+        const small = u32.From(value) else {
+            return 0
+        }
+        small
+    }
+
+    // Reads a signed number.
+    fn I32(&self) i32 {
+        const value = self.U32()
+        if value < 2147483648 {
+            const small = i32.From(value) else {
+                return 0
+            }
+            return small
+        }
+        const low = i64.From(value) - 4294967296
+        const small = i32.From(low) else {
+            return 0
+        }
+        small
+    }
+
+    // Reads a number in 24.8 fixed point.
+    fn Fixed(&self) f64 {
+        FixedValue(self.I32())
+    }
+
+    // Reads a string; a null one reads as empty.
+    fn Text(&self) String {
+        const size = u64.From(self.U32())
+        if size == 0 return ""
+        const end = self.at + size
+        const raw = self.data.Slice(self.at, end - 1) else {
+            self.Short = true
+            return ""
+        }
+        self.at += padded(size)
+        texts.Lossy(raw)
+    }
+
+    // Reads an array of bytes.
+    fn Array(&self) own bytes.Bytes {
+        const size = u64.From(self.U32())
+        const raw = self.data.Slice(self.at, self.at + size) else {
+            self.Short = true
+            return bytes.FromText("")
+        }
+        self.at += padded(size)
+        raw
+    }
+}
+
+// Reads the arguments of an event.
+fn ArgsOf(event Event) own Args {
+    const size = event.Data.Len() else {
+        return own Args { data = bytes.FromText("") at = 0 Short = true }
+    }
+    const copied = event.Data.Slice(0, size) else {
+        return own Args { data = bytes.FromText("") at = 0 Short = true }
+    }
+    own Args { data = copied at = 0 Short = false }
+}

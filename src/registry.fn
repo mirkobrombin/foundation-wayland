@@ -1,0 +1,153 @@
+package wayland
+
+import std.collections
+import std.text
+
+// An interface the compositor offers, as the registry announced it.
+struct Global {
+    // Holds the number the registry knows it by.
+    Name u32
+    // Holds the name of the interface, as `wl_seat`.
+    Interface String
+    // Holds the highest version the compositor speaks.
+    Version u32
+}
+
+// Asks the display for the registry and returns its id. The registry
+// announces every global with a `global` event, opcode 0.
+fn GetRegistry(&connection Connection) Result<u32, Error> {
+    const registry = connection.NewId()
+    var request = NewRequest(1, 1)
+    request.U32(registry)
+    connection.Send(&request) else error {
+        return .Err(error)
+    }
+    .Ok(registry)
+}
+
+// Reads a `global` announcement of a registry; nothing for any other
+// event.
+fn GlobalOf(event Event, registry u32) Option<Global> {
+    if event.Object != registry || event.Opcode != 0 return .None
+    var args = ArgsOf(event)
+    const name = args.U32()
+    const iface = args.Text()
+    const version = args.U32()
+    if args.Short return .None
+    .Some(Global { Name = name Interface = iface Version = version })
+}
+
+// Reads the name of a global the registry withdrew; nothing for any
+// other event.
+fn RemovedGlobal(event Event, registry u32) Option<u32> {
+    if event.Object != registry || event.Opcode != 1 return .None
+    var args = ArgsOf(event)
+    const name = args.U32()
+    if args.Short return .None
+    .Some(name)
+}
+
+// The globals a compositor announced, in the order it announced them.
+struct Globals {
+    list own collections.Queue<Global>
+
+    // Remembers an announcement; a later one under the same interface is
+    // found first.
+    fn Add(&self, found Global) void {
+        self.list.Enqueue(copied(found))
+    }
+
+    // Finds the last global announced for an interface.
+    fn Find(&self, iface String) Option<Global> {
+        var found Option<Global> = .None
+        var count = self.list.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.list.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.Interface == iface {
+                        found = .Some(copied(entry))
+                    }
+                    self.list.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Lists every global announced for an interface, in order.
+    fn All(&self, iface String) own collections.Queue<Global> {
+        var out = collections.NewQueue<Global>()
+        var count = self.list.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.list.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.Interface == iface {
+                        out.Enqueue(copied(entry))
+                    }
+                    self.list.Enqueue($entry)
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Forgets a global the registry withdrew.
+    fn Remove(&self, name u32) void {
+        var count = self.list.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.list.Dequeue()
+            match next {
+                Some(entry): {
+                    if entry.Name != name {
+                        self.list.Enqueue($entry)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+fn copied(entry Global) Global {
+    Global {
+        Name = entry.Name
+        Interface = text.Copy(entry.Interface)
+        Version = entry.Version
+    }
+}
+
+// Starts an empty set of globals.
+fn NewGlobals() own Globals {
+    own Globals { list = collections.NewQueue<Global>() }
+}
+
+// Binds a global at the lower of its version and `wanted`, and returns
+// the id of the new object.
+fn Bind(
+    &connection Connection,
+    registry u32,
+    found Global,
+    wanted u32
+) Result<u32, Error> {
+    var version = found.Version
+    if wanted < version {
+        version = wanted
+    }
+    const id = connection.NewId()
+    var request = NewRequest(registry, 0)
+    request.U32(found.Name)
+    request.Text(found.Interface)
+    request.U32(version)
+    request.U32(id)
+    connection.Send(&request) else error {
+        return .Err(error)
+    }
+    .Ok(id)
+}

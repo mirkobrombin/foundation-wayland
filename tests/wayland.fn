@@ -1,0 +1,268 @@
+package wayland
+
+import linux
+import std.env
+import std.text
+import std.bytes
+import texts
+
+fn hexOf(value String) own bytes.Bytes {
+    const read = texts.FromHex(value) else {
+        panic("bad hex")
+    }
+    read
+}
+
+fn encoded(&request Request) String {
+    const made = request.Encoded()
+    match made {
+        Some(data): texts.Hex(data)
+        None: "broken"
+    }
+}
+
+fn pair() linux.SocketEnds {
+    const ends = linux.SocketPair() else {
+        panic("cannot create a socket pair")
+    }
+    ends
+}
+
+fn serverSends(descriptor i32, hex String) void {
+    const data = hexOf(hex)
+    const wrote = linux.WriteSome(descriptor, data) else {
+        panic("the server cannot write")
+    }
+    discard wrote
+}
+
+fn serverReads(descriptor i32) String {
+    const read = linux.ReadSome(descriptor, 4096) else {
+        panic("the server cannot read")
+    }
+    texts.Hex(read)
+}
+
+test "requests are laid out as the protocol says" {
+    var request = NewRequest(7, 3)
+    request.U32(9)
+    request.I32(0 - 5)
+    request.Fixed(1.5)
+    request.Text("wl_seat")
+    request.Array(bytes.FromText("abcde"))
+    const expected = "07000000" + "03002c00" + "09000000" + "fbffffff" +
+        "80010000" + "08000000" + "776c5f7365617400" + "05000000" +
+        "6162636465000000"
+    expect(encoded(&request) == expected)
+    expect(FixedOf(0.0 - 1.0) == 0 - 256)
+    expect(FixedValue(384) == 1.5)
+}
+
+test "arguments are read back in order" {
+    const body = "09000000" + "fbffffff" + "80010000" + "08000000" +
+        "776c5f7365617400" + "03000000" + "78797a00"
+    const event = Event { Object = 2 Opcode = 0 Data = hexOf(body) }
+    var args = ArgsOf(event)
+    expect(args.U32() == 9)
+    expect(args.I32() == 0 - 5)
+    expect(args.Fixed() == 1.5)
+    expect(args.Text() == "wl_seat")
+    expect(texts.Lossy(args.Array()) == "xyz")
+    expect(!args.Short)
+    expect(args.U32() == 0 && args.Short)
+}
+
+test "the registry announces its globals within a roundtrip" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    const registry = GetRegistry(&connection) else error {
+        panic(Describe(error))
+    }
+    expect(registry == 2)
+    serverSends(
+        ends.Second,
+        "02000000" + "00001c00" + "05000000" + "08000000" +
+        "776c5f7365617400" + "07000000" + "02000000" + "00002000" +
+        "06000000" + "0a000000" + "776c5f6f75747075" + "74000000" +
+        "04000000" + "03000000" + "00000c00" + "01000000"
+    )
+    const answered = connection.Roundtrip(1000) else error {
+        panic(Describe(error))
+    }
+    var events = answered
+    expect(events.Len() == 2)
+    var globals = NewGlobals()
+    while events.Len() > 0 {
+        const next = events.Dequeue()
+        match next {
+            Some(event): match GlobalOf(event, registry) {
+                Some(found): globals.Add(found)
+                None: {}
+            }
+            None: {}
+        }
+    }
+    const seat = globals.Find("wl_seat")
+    match seat {
+        Some(found): expect(found.Name == 5 && found.Version == 7)
+        None: panic("no seat")
+    }
+    const asked = serverReads(ends.Second)
+    expect(asked == "0100000001000c0002000000" + "0100000000000c0003000000")
+    const output = match globals.Find("wl_output") {
+        Some(found): found
+        None: panic("no output")
+    }
+    const bound = Bind(&connection, registry, output, 2) else error {
+        panic(Describe(error))
+    }
+    expect(bound == 4)
+    const binding = serverReads(ends.Second)
+    expect(
+        binding == "02000000" + "00002400" + "06000000" + "0a000000" +
+        "776c5f6f75747075" + "74000000" + "02000000" + "04000000"
+    )
+    globals.Remove(6)
+    match globals.Find("wl_output") {
+        Some(found): panic("still there")
+        None: {}
+    }
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a message that arrives in two parts is read once whole" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    serverSends(ends.Second, "09000000" + "02001000")
+    const first = connection.Read() else error {
+        panic(Describe(error))
+    }
+    expect(first.Len() == 0)
+    serverSends(ends.Second, "2a000000" + "2b000000")
+    const second = connection.Read() else error {
+        panic(Describe(error))
+    }
+    expect(second.Len() == 1)
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a protocol error is reported in words" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    serverSends(
+        ends.Second,
+        "01000000" + "00001800" + "03000000" + "02000000" + "04000000" +
+        "62616400"
+    )
+    const read = connection.Read()
+    match read {
+        Ok(events): panic("no error")
+        Err(error): expect(Describe(error) == "wayland protocol error")
+    }
+    expect(connection.Problem == "wayland error 2: bad")
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a descriptor the compositor passes is taken with its event" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    const pipe = linux.Pipe() else {
+        panic("cannot create a pipe")
+    }
+    const wrote = linux.WriteWithDescriptor(
+        ends.Second,
+        hexOf("0500000000000800"),
+        pipe.Writer
+    ) else {
+        panic("cannot pass")
+    }
+    expect(wrote == 8)
+    linux.CloseDescriptor(pipe.Writer)
+    const events = connection.Read() else error {
+        panic(Describe(error))
+    }
+    expect(events.Len() == 1)
+    const passed = connection.TakeDescriptor()
+    expect(passed >= 0)
+    const sent = linux.WriteSome(passed, bytes.FromText("hi")) else {
+        panic("cannot write through it")
+    }
+    expect(sent == 2)
+    linux.CloseDescriptor(passed)
+    const got = linux.ReadSome(pipe.Reader, 16) else {
+        panic("nothing came")
+    }
+    expect(texts.Lossy(got) == "hi")
+    expect(connection.TakeDescriptor() < 0)
+    linux.CloseDescriptor(pipe.Reader)
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a roundtrip nobody answers gives up" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    const waited = connection.Roundtrip(50)
+    match waited {
+        Ok(events): panic("answered")
+        Err(error): {
+            expect(Describe(error) == "the compositor did not answer in time")
+        }
+    }
+    linux.CloseDescriptor(ends.Second)
+}
+
+test "a closed connection is told apart" {
+    const ends = pair()
+    var connection = FromDescriptor(ends.First)
+    linux.CloseDescriptor(ends.Second)
+    const read = connection.Read()
+    match read {
+        Ok(events): panic("read from nothing")
+        Err(error): {
+            const said = Describe(error)
+            expect(said == "the compositor closed the connection")
+        }
+    }
+}
+
+test "a running compositor announces its globals" {
+    const configured = env.Get("WAYLAND_TEST_SOCKET") else {
+        return
+    }
+    const socket = match configured {
+        Some(path): text.Copy(path)
+        None: {
+            return
+        }
+    }
+    const reached = Connect(socket, 2000) else error {
+        panic(Describe(error))
+    }
+    var connection = reached
+    const registry = GetRegistry(&connection) else error {
+        panic(Describe(error))
+    }
+    const answered = connection.Roundtrip(2000) else error {
+        panic(Describe(error))
+    }
+    var events = answered
+    var globals = NewGlobals()
+    while events.Len() > 0 {
+        const next = events.Dequeue()
+        match next {
+            Some(event): match GlobalOf(event, registry) {
+                Some(found): globals.Add(found)
+                None: {}
+            }
+            None: {}
+        }
+    }
+    match globals.Find("wl_compositor") {
+        Some(found): expect(found.Version >= 1)
+        None: panic("no wl_compositor")
+    }
+    match globals.Find("wl_shm") {
+        Some(found): expect(found.Version >= 1)
+        None: panic("no wl_shm")
+    }
+}

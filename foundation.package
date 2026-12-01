@@ -1,0 +1,10 @@
+format foundation.package/v1
+name wayland
+version 0.1.0
+language 1
+fcs strict
+source src
+test_source tests
+dependency linux ^0.1.36 registry foundation
+dependency reals ^0.1.1 registry foundation
+dependency texts ^0.1.8 registry foundation

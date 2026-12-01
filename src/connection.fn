@@ -1,0 +1,356 @@
+package wayland
+
+import linux
+import std.bytes
+import std.collections
+import std.env
+import std.format
+import std.text
+import texts
+
+// Tells why talking to the compositor failed.
+enum Error {
+    // The socket could not be reached.
+    Unreachable
+    // The compositor closed the connection.
+    Closed
+    // A message could not be written or read whole.
+    Broken
+    // The compositor sent a protocol error; `Connection.Problem` says
+    // which.
+    Protocol
+    // No answer came in time.
+    TimedOut
+    // The system failed on the socket.
+    Failed
+}
+
+// Says in words what went wrong.
+fn Describe(error Error) String {
+    match error {
+        Unreachable: "cannot reach the compositor"
+        Closed: "the compositor closed the connection"
+        Broken: "broken wayland message"
+        Protocol: "wayland protocol error"
+        TimedOut: "the compositor did not answer in time"
+        Failed: "the wayland socket failed"
+    }
+}
+
+// Finds the socket a client of the session connects to, from
+// `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` as libwayland does.
+fn SessionSocket() String {
+    var display = "wayland-0"
+    match env.Get("WAYLAND_DISPLAY") {
+        Ok(found): match found {
+            Some(value): {
+                if value != "" {
+                    display = text.Copy(value)
+                }
+            }
+            None: {}
+        }
+        Err(error): {}
+    }
+    if text.StartsWith(display, "/") return display
+    var runtime = ""
+    match env.Get("XDG_RUNTIME_DIR") {
+        Ok(found): match found {
+            Some(value): {
+                runtime = text.Copy(value)
+            }
+            None: {}
+        }
+        Err(error): {}
+    }
+    runtime + "/" + display
+}
+
+// A connection to a compositor. Object 1 is the display; ids for new
+// objects come from `NewId` and are never reused.
+struct Connection {
+    descriptor i32
+    next u32
+    pending own bytes.Bytes
+    passed own collections.Queue<i32>
+    stale i32
+    // Holds the last protocol error the compositor sent, in words.
+    Problem String
+
+    // Returns the descriptor to watch for events.
+    fn Descriptor(self) i32 {
+        self.descriptor
+    }
+
+    // Reserves the id of a new object.
+    fn NewId(&self) u32 {
+        const id = self.next
+        self.next += 1
+        id
+    }
+
+    // Sends a request.
+    fn Send(&self, &request Request) Result<void, Error> {
+        const encoded = request.Encoded()
+        const message = match encoded {
+            Some(found): found
+            None: {
+                return .Err(.Broken)
+            }
+        }
+        var start u64 = 0
+        if request.Descriptor >= 0 {
+            const wrote = linux.WriteWithDescriptor(
+                self.descriptor,
+                message,
+                request.Descriptor
+            ) else error {
+                return .Err(failure(error))
+            }
+            start = wrote
+        }
+        writeAll(self.descriptor, message, start)
+    }
+
+    // Takes the next descriptor the compositor passed, for an event
+    // whose arguments carry one, in the order they came; -1 when none
+    // is left. The caller owns it.
+    fn TakeDescriptor(&self) i32 {
+        const next = self.passed.Dequeue()
+        match next {
+            Some(found): {
+                if self.stale > 0 {
+                    self.stale -= 1
+                }
+                found
+            }
+            None: 0 - 1
+        }
+    }
+
+    // Reads what the socket holds now and returns the whole events in
+    // it. On a socket that waits, it waits for something to come; on
+    // one that does not, nothing waiting gives no events. Descriptors no
+    // event took by the next read are closed.
+    fn Read(&self) Result<own collections.Queue<Event>, Error> {
+        self.closeStale()
+        const read = linux.ReadWithDescriptors(self.descriptor, 65536)
+        var carried = match read {
+            Ok(found): found
+            Err(error): {
+                if linux.NothingYet(error) {
+                    return .Ok(collections.NewQueue<Event>())
+                }
+                return .Err(failure(error))
+            }
+        }
+        const size = carried.Data.Len() else {
+            return .Err(.Broken)
+        }
+        if size == 0 return .Err(.Closed)
+        while carried.Descriptors.Len() > 0 {
+            const next = carried.Descriptors.Dequeue()
+            match next {
+                Some(found): self.passed.Enqueue(found)
+                None: {}
+            }
+        }
+        const joined = appended(self.pending, carried.Data) else {
+            return .Err(.Broken)
+        }
+        self.pending = joined
+        self.split()
+    }
+
+    fn split(&self) Result<own collections.Queue<Event>, Error> {
+        var out = collections.NewQueue<Event>()
+        var at u64 = 0
+        const size = self.pending.Len() else {
+            return .Err(.Broken)
+        }
+        while size - at >= 8 {
+            const object = littleAt(self.pending, at)
+            const head = littleAt(self.pending, at + 4)
+            const length = head >> 16
+            if length < 8 return .Err(.Broken)
+            if length > size - at break
+            const data = self.pending.Slice(at + 8, at + length) else {
+                return .Err(.Broken)
+            }
+            const id = u32.From(object) else {
+                return .Err(.Broken)
+            }
+            const opcode = u16.From(head & 65535) else {
+                return .Err(.Broken)
+            }
+            const event = Event { Object = id Opcode = opcode Data = data }
+            if id == 1 && opcode == 0 {
+                var args = ArgsOf(event)
+                const culprit = args.U32()
+                const code = args.U32()
+                const message = args.Text()
+                const number = format.U32(code)
+                self.Problem = "wayland error " + number + ": " + message
+                discard culprit
+                return .Err(.Protocol)
+            }
+            out.Enqueue($event)
+            at += length
+        }
+        const rest = self.pending.Slice(at, size) else {
+            return .Err(.Broken)
+        }
+        self.pending = rest
+        if at == size {
+            self.stale = self.passed.Len()
+        }
+        .Ok(out)
+    }
+
+    fn closeStale(&self) void {
+        while self.stale > 0 {
+            self.stale -= 1
+            const next = self.passed.Dequeue()
+            match next {
+                Some(found): linux.CloseDescriptor(found)
+                None: {
+                    self.stale = 0
+                }
+            }
+        }
+    }
+
+    // Asks the compositor to answer once it handled every request sent
+    // so far and waits for that answer, at most the given milliseconds.
+    // Returns the events that came with it, in order, its own answer
+    // left out.
+    fn Roundtrip(
+        &self,
+        milliseconds u64
+    ) Result<own collections.Queue<Event>, Error> {
+        const callback = self.NewId()
+        var sync = NewRequest(1, 0)
+        sync.U32(callback)
+        self.Send(&sync) else error {
+            return .Err(error)
+        }
+        var out = collections.NewQueue<Event>()
+        const poller = linux.NewPoller() else {
+            return .Err(.Failed)
+        }
+        poller.Watch(self.descriptor, 1) else {
+            return .Err(.Failed)
+        }
+        const started = linux.MonotonicMicroseconds() / 1000
+        while true {
+            const spent = linux.MonotonicMicroseconds() / 1000 - started
+            if spent >= milliseconds return .Err(.TimedOut)
+            const left = i64.From(milliseconds - spent) else {
+                return .Err(.TimedOut)
+            }
+            const ready = poller.Wait(left) else {
+                return .Err(.Failed)
+            }
+            if ready.TimedOut return .Err(.TimedOut)
+            const arrived = self.Read() else error {
+                return .Err(error)
+            }
+            var events = arrived
+            var done = false
+            while events.Len() > 0 {
+                const next = events.Dequeue()
+                match next {
+                    Some(event): {
+                        if event.Object == callback {
+                            done = true
+                            continue
+                        }
+                        out.Enqueue($event)
+                    }
+                    None: {}
+                }
+            }
+            if done return .Ok(out)
+        }
+        .Err(.Failed)
+    }
+
+    fn drop(&self) void {
+        if self.descriptor < 0 return
+        linux.CloseDescriptor(self.descriptor)
+        self.descriptor = 0 - 1
+        while self.passed.Len() > 0 {
+            const next = self.passed.Dequeue()
+            match next {
+                Some(found): linux.CloseDescriptor(found)
+                None: {}
+            }
+        }
+    }
+}
+
+fn failure(error linux.Error) Error {
+    if linux.NothingYet(error) return .TimedOut
+    .Failed
+}
+
+fn appended(head bytes.Bytes, tail bytes.Bytes) Result<own bytes.Bytes, Error> {
+    const headSize = head.Len() else {
+        return .Err(.Broken)
+    }
+    const tailSize = tail.Len() else {
+        return .Err(.Broken)
+    }
+    const sized = bytes.NewBuilder(headSize + tailSize) else {
+        return .Err(.Broken)
+    }
+    var out = sized
+    out.Write(head) else {
+        return .Err(.Broken)
+    }
+    out.Write(tail) else {
+        return .Err(.Broken)
+    }
+    const made = out.Finish() else {
+        return .Err(.Broken)
+    }
+    .Ok(made)
+}
+
+fn writeAll(descriptor i32, data bytes.Bytes, from u64) Result<void, Error> {
+    const size = data.Len() else {
+        return .Err(.Broken)
+    }
+    var at = from
+    while at < size {
+        const left = data.Slice(at, size) else {
+            return .Err(.Broken)
+        }
+        const written = linux.WriteSome(descriptor, left) else error {
+            return .Err(failure(error))
+        }
+        at += written
+    }
+    .Ok
+}
+
+// Wraps a connected socket; the connection owns and closes it.
+fn FromDescriptor(descriptor i32) own Connection {
+    own Connection {
+        descriptor = descriptor
+        next = 2
+        pending = bytes.FromText("")
+        passed = collections.NewQueue<i32>()
+        stale = 0
+        Problem = ""
+    }
+}
+
+// Connects to the compositor listening on a socket. Reads and writes
+// give up after the given milliseconds; 0 waits without limit.
+fn Connect(path String, milliseconds u64) Result<own Connection, Error> {
+    const descriptor = linux.ConnectLocal(path, milliseconds) else {
+        return .Err(.Unreachable)
+    }
+    .Ok(FromDescriptor(descriptor))
+}
