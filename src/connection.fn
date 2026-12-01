@@ -6,7 +6,6 @@ import std.collections
 import std.env
 import std.format
 import std.text
-import texts
 
 // Tells why talking to the compositor failed.
 enum Error {

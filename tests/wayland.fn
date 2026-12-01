@@ -1,9 +1,9 @@
 package wayland
 
 import linux
+import std.bytes
 import std.env
 import std.text
-import std.bytes
 import texts
 
 fn hexOf(value String) own bytes.Bytes {

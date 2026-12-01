@@ -24,7 +24,7 @@ closed at the next read.
 ## Use
 
 ```
-dependency wayland ^0.1.0 registry foundation
+dependency wayland ^0.1.1 registry foundation
 ```
 
 ```foundation
